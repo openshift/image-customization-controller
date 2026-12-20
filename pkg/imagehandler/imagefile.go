@@ -14,6 +14,8 @@ limitations under the License.
 package imagehandler
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"time"
@@ -22,8 +24,11 @@ import (
 )
 
 // imageFile is the http.File use in imageFileSystem.
+//
+// The instance registered in imageFileSystem.images is shared by every request
+// for that image. Only a per-request copy of it may be initialized, so any
+// field added here must be safe to copy by value.
 type imageFile struct {
-	io.ReadSeekCloser
 	name            string
 	size            int64
 	arch            string
@@ -38,28 +43,32 @@ type imageFile struct {
 
 var _ fs.File = &imageFile{}
 
+// Init opens a reader over the base image. It must only ever be called on a
+// per-request copy of an imageFile, never on the instance shared via
+// imageFileSystem.images: initializing twice would overwrite the reader of an
+// in-flight request and leak its file descriptor, so that is refused here
+// rather than left to the caller.
 func (f *imageFile) Init(inputFile baseFile) error {
 	if f.imageReader != nil {
-		return nil
+		return fmt.Errorf("image file %s is already initialized", f.name)
 	}
 
-	var err error
 	ignition := &isoeditor.IgnitionContent{Config: f.ignitionContent}
-	f.imageReader, err = inputFile.InsertIgnition(ignition)
+	reader, err := inputFile.InsertIgnition(ignition)
 	if err != nil {
 		return err
 	}
+	f.imageReader = reader
+
 	if f.initramfs {
-		size, err := f.imageReader.Seek(0, io.SeekEnd)
-		if err != nil {
-			f.Close()
-			return err
+		// The size is only known once the ignition archive has been appended.
+		size, err := reader.Seek(0, io.SeekEnd)
+		if err == nil {
+			f.size = size
+			_, err = reader.Seek(0, io.SeekStart)
 		}
-		f.size = size
-		_, err = f.imageReader.Seek(0, io.SeekStart)
 		if err != nil {
-			f.Close()
-			return err
+			return errors.Join(err, f.Close())
 		}
 	}
 	return nil
