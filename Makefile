@@ -22,8 +22,11 @@ all: image-customization-controller image-customization-server
 
 test: generate lint unit
 
+# -race is required, not a nicety: the image handler serves concurrent
+# requests, and its regression tests only detect shared state reliably when
+# the race detector is on. CGO_ENABLED is set explicitly because -race needs it.
 unit:
-	go test $(VERBOSE) ./... -coverprofile cover.out
+	CGO_ENABLED=1 go test $(VERBOSE) ./... -race -coverprofile cover.out
 
 image-customization-controller: generate
 	go build -ldflags $(LDFLAGS) -o bin/image-customization-controller cmd/controller/main.go

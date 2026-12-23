@@ -60,11 +60,19 @@ func (f *imageFileSystem) Open(name string) (http.File, error) {
 		baseImage = f.getBaseImage(im.arch, im.stream, im.initramfs)
 	}
 
-	if err := im.Init(baseImage); err != nil {
+	// The imageFile stored in f.images is shared by every request for this
+	// image, so it must not be used as the http.File: serve a copy that owns
+	// its own reader, otherwise concurrent downloads corrupt each other.
+	// Copying it without holding f.mu is safe precisely because nothing ever
+	// writes to the shared instance; Init() and Close() only touch the copy.
+	clone := *im
+	clone.imageReader = nil
+
+	if err := clone.Init(baseImage); err != nil {
 		f.log.Error(err, "failed to create image stream")
 		return nil, err
 	}
-	return im, nil
+	return &clone, nil
 }
 
 // fileInfo interface implementation

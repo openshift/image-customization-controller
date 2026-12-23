@@ -14,6 +14,7 @@ limitations under the License.
 package imagehandler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -26,23 +27,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/openshift/image-customization-controller/pkg/env"
 )
 
-type closer struct {
-	io.ReadSeeker
-}
+const testImageContent = `aiosetnarsetin`
 
-func (c closer) Close() error {
-	return nil
-}
-
-func nopCloser(stream io.ReadSeeker) io.ReadSeekCloser {
-	return closer{stream}
-}
+// requestTimeout bounds every HTTP request made by these tests, so a hung
+// reader fails the test instead of blocking it.
+const requestTimeout = 30 * time.Second
 
 func TestImageHandler(t *testing.T) {
 	req, err := http.NewRequest("GET", "/host-xyz-45-uuid", nil)
@@ -51,7 +47,7 @@ func TestImageHandler(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	imageServer := testImageFileSystem()
+	imageServer := testImageFileSystem(t)
 
 	handler := http.FileServer(imageServer.FileSystem())
 	handler.ServeHTTP(rr, req)
@@ -62,39 +58,212 @@ func TestImageHandler(t *testing.T) {
 			status, http.StatusOK)
 	}
 
-	// Check the response body is what we expect.
-	expected := `aiosetnarsetin`
-	if rr.Body.String() != expected {
-		t.Errorf("handler returned unexpected body: got %v want %v",
-			rr.Body.String(), expected)
+	// The served image is the base image with the ignition archive appended.
+	if !strings.HasPrefix(rr.Body.String(), testImageContent) {
+		t.Errorf("handler returned unexpected body: got %v want prefix %v",
+			rr.Body.String(), testImageContent)
+	}
+	if rr.Body.Len() <= len(testImageContent) {
+		t.Errorf("handler returned no ignition content: body length %d", rr.Body.Len())
 	}
 }
 
-func testImageFileSystem() *imageFileSystem {
+// testImageFileSystem returns an imageFileSystem backed by a real file on
+// disk. A plain file is usable as an initramfs base image, since the reader
+// just appends the ignition archive to whatever it contains.
+func testImageFileSystem(t *testing.T) *imageFileSystem {
+	t.Helper()
+
+	baseFilename := filepath.Join(t.TempDir(), "ipa.initramfs")
+	if err := os.WriteFile(baseFilename, []byte(testImageContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
 	baseURL, _ := url.Parse("http://localhost:8080")
 	return &imageFileSystem{
-		log: zap.New(zap.UseDevMode(true)),
-		isoFiles: map[streamArchKey]*baseIso{
-			{arch: "host"}: {baseFileData{filename: "dummyfile.iso", size: 12345}},
+		log:      zap.New(zap.UseDevMode(true)),
+		isoFiles: map[streamArchKey]*baseIso{},
+		initramfsFiles: map[streamArchKey]*baseInitramfs{
+			{arch: "host"}: newBaseInitramfs(baseFilename),
 		},
 		baseURL: baseURL,
 		keys: map[string]string{
-			"host-xyz-45-uuid": "host-xyz-45.iso",
+			"host-xyz-45-uuid": "host-xyz-45.initramfs",
 		},
 		images: map[string]*imageFile{
-			"host-xyz-45.iso": {
+			"host-xyz-45.initramfs": {
 				name:            "host-xyz-45-uuid",
-				size:            12345,
 				ignitionContent: []byte("asietonarst"),
-				imageReader:     nopCloser(strings.NewReader("aiosetnarsetin")),
+				initramfs:       true,
 			},
 		},
 		mu: &sync.Mutex{},
 	}
 }
 
+// TestImageHandlerConcurrentRequests is a regression test: concurrent
+// downloads of the same image used to share a single reader, which resulted in
+// truncated and interleaved responses.
+func TestImageHandlerConcurrentRequests(t *testing.T) {
+	imageServer := testImageFileSystem(t)
+	server := httptest.NewServer(http.FileServer(imageServer.FileSystem()))
+	defer server.Close()
+
+	client := server.Client()
+
+	get := func() (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			server.URL+"/host-xyz-45-uuid", nil)
+		if err != nil {
+			return "", err
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if err := resp.Body.Close(); err != nil {
+				t.Errorf("closing response body: %v", err)
+			}
+		}()
+
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("unexpected status %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(resp.Body)
+		return string(body), err
+	}
+
+	// Fetch once on its own to get the expected content.
+	expected, err := get()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const concurrency = 20
+
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			body, err := get()
+			if err != nil {
+				errs <- err
+				return
+			}
+			switch {
+			case len(body) != len(expected):
+				errs <- fmt.Errorf("truncated download: got %d bytes, want %d",
+					len(body), len(expected))
+			case body != expected:
+				// Same length, different bytes: readers interleaved.
+				errs <- fmt.Errorf("corrupted download: %d bytes, but the content "+
+					"differs from a download made on its own", len(body))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// TestImageFileOpenIsIndependent checks that Open() never hands out the shared
+// imageFile, so that two readers of the same image have no state in common.
+func TestImageFileOpenIsIndependent(t *testing.T) {
+	imageServer := testImageFileSystem(t)
+
+	shared := imageServer.imageFileByName("host-xyz-45-uuid")
+	if shared == nil {
+		t.Fatal("test image not found")
+	}
+
+	first, err := imageServer.Open("/host-xyz-45-uuid")
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	defer func() {
+		if err := first.Close(); err != nil {
+			t.Errorf("closing first reader: %v", err)
+		}
+	}()
+
+	second, err := imageServer.Open("/host-xyz-45-uuid")
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	defer func() {
+		if err := second.Close(); err != nil {
+			t.Errorf("closing second reader: %v", err)
+		}
+	}()
+
+	if first == second {
+		t.Fatal("Open returned the same file twice")
+	}
+	if shared.imageReader != nil {
+		t.Error("Open initialized the shared imageFile")
+	}
+
+	// Drain the first reader; the second one must be unaffected.
+	drained, err := io.ReadAll(first)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+
+	body, err := io.ReadAll(second)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if len(body) == 0 || string(body) != string(drained) {
+		t.Errorf("second reader returned %d bytes, want %d", len(body), len(drained))
+	}
+}
+
+// TestImageFileInitRejectsReinitialization checks that Init() refuses to
+// replace a reader that is already open, rather than leaking its descriptor.
+func TestImageFileInitRejectsReinitialization(t *testing.T) {
+	imageServer := testImageFileSystem(t)
+
+	shared := imageServer.imageFileByName("host-xyz-45-uuid")
+	if shared == nil {
+		t.Fatal("test image not found")
+	}
+	base := imageServer.getBaseImage(shared.arch, shared.stream, shared.initramfs)
+	if base == nil {
+		t.Fatal("base image not found")
+	}
+
+	f := *shared
+	if err := f.Init(base); err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("closing reader: %v", err)
+		}
+	}()
+
+	opened := f.imageReader
+	if err := f.Init(base); err == nil {
+		t.Error("Init on an already initialized imageFile should fail")
+	}
+	if f.imageReader != opened {
+		t.Error("a refused Init replaced the open reader")
+	}
+}
+
 func TestImageHandlerRejectsDirectoryListing(t *testing.T) {
-	imageServer := testImageFileSystem()
+	imageServer := testImageFileSystem(t)
 	handler := http.FileServer(imageServer.FileSystem())
 
 	rr := httptest.NewRecorder()
@@ -123,7 +292,7 @@ func TestImageHandlerRejectsDirectoryListing(t *testing.T) {
 }
 
 func TestImageFileSystemOpenRootDenied(t *testing.T) {
-	imageServer := testImageFileSystem()
+	imageServer := testImageFileSystem(t)
 
 	_, err := imageServer.Open("/")
 	if !errors.Is(err, fs.ErrPermission) {
